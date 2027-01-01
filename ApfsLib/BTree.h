@@ -92,6 +92,7 @@ public:
 	// virtual uint32_t Find(const void *key, size_t key_size, BTCompareFunc func) const = 0;
 
 	const std::vector<uint8_t> &block() const { return m_block; }
+	const btree_node_phys_t *header() const { return m_btn; }
 
 protected:
 	std::vector<uint8_t> m_block;
@@ -188,6 +189,7 @@ private:
 
 class BTreeIterator
 {
+	friend class BTree;
 public:
 	BTreeIterator();
 	BTreeIterator(BTree *tree, const std::shared_ptr<BTreeNode> &node, uint32_t index);
@@ -206,4 +208,5 @@ private:
 	uint32_t m_index;
 
 	std::shared_ptr<BTreeNode> next_node();
+	static std::shared_ptr<BTreeNode> leaf_from(BTree *tree, std::shared_ptr<BTreeNode> node, uint32_t pidx);
 };
