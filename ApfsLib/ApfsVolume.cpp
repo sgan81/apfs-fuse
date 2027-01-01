@@ -165,6 +165,13 @@ bool ApfsVolume::MountSnapshot(paddr_t apsb_paddr, xid_t snap_xid)
 		return false;
 	}
 
+	const apfs_superblock_t *snap_sb = reinterpret_cast<const apfs_superblock_t *>(blk.data());
+
+	if (snap_sb->apfs_o.o_xid != snap_xid || memcmp(&snap_sb->apfs_vol_uuid, &m_sb.apfs_vol_uuid, sizeof(m_sb.apfs_vol_uuid)) != 0) {
+		std::cerr << "DAMAGED snapshot header: block " << std::dec << snap_val->sblock_oid << " belongs to something else (xid " << snap_sb->apfs_o.o_xid << " type " << snap_sb->apfs_o.o_type << ")" << std::endl;
+		return false;
+	}
+
 	memcpy(&m_sb, blk.data(), sizeof(m_sb));
 
 	if (m_sb.apfs_magic != APFS_MAGIC)

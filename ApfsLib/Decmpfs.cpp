@@ -146,9 +146,12 @@ bool DecompressFile(ApfsDir &dir, uint64_t ino, std::vector<uint8_t> &decompress
 		{
 			RsrcForkHeader rsrc_hdr;
 
+			if (rsrc.size() < sizeof(rsrc_hdr))
+				return false;
+
 			memcpy(&rsrc_hdr, rsrc.data(), sizeof(rsrc_hdr));
 
-			if (rsrc_hdr.data_offset > rsrc.size())
+			if (rsrc_hdr.data_offset + sizeof(uint32_t) + sizeof(uint32_t) > rsrc.size())
 			{
 				if (g_debug & Dbg_Errors)
 					std::cout << "Decmpfs: Invalid data offset in rsrc header." << std::endl;
@@ -158,10 +161,20 @@ bool DecompressFile(ApfsDir &dir, uint64_t ino, std::vector<uint8_t> &decompress
 			const uint8_t *cmpf_rsrc_base = rsrc.data() + rsrc_hdr.data_offset + sizeof(uint32_t);
 			const CmpfRsrc *cmpf_rsrc = reinterpret_cast<const CmpfRsrc *>(cmpf_rsrc_base);
 
+			const size_t rsrc_len = rsrc.size() - rsrc_hdr.data_offset - sizeof(uint32_t);
+
+			if (hdr->size > UINT32_MAX - 0xFFFF || cmpf_rsrc->entries != (hdr->size + 0xFFFF) >> 16 ||
+				sizeof(uint32_t) + cmpf_rsrc->entries * sizeof(cmpf_rsrc->entry[0]) > rsrc_len)
+				return false;
+
 			decompressed.resize((hdr->size + 0xFFFF) & 0xFFFF0000);
 
 			for (k = 0; k < cmpf_rsrc->entries; k++)
 			{
+				if (cmpf_rsrc->entry[k].size == 0 || cmpf_rsrc->entry[k].off > rsrc_len ||
+					cmpf_rsrc->entry[k].size > rsrc_len - cmpf_rsrc->entry[k].off)
+					return false;
+
 				size_t src_offset = cmpf_rsrc->entry[k].off;
 				const uint8_t *src = cmpf_rsrc_base + src_offset;
 				size_t src_len = cmpf_rsrc->entry[k].size;
@@ -206,9 +219,15 @@ bool DecompressFile(ApfsDir &dir, uint64_t ino, std::vector<uint8_t> &decompress
 		{
 			const uint32_t *off_list = reinterpret_cast<const uint32_t *>(rsrc.data());
 
+			if (hdr->size > UINT32_MAX - 0xFFFF || (((hdr->size + 0xFFFF) >> 16) + 1) * sizeof(uint32_t) > rsrc.size())
+				return false;
+
 			decompressed.resize((hdr->size + 0xFFFF) & 0xFFFF0000);
 
 			for (k = 0; (k << 16) < decompressed.size(); k++) {
+				if (off_list[k] >= off_list[k + 1] || off_list[k + 1] > rsrc.size())
+					return false;
+
 				size_t expected_len = hdr->size - (0x10000 * k);
 				if (expected_len > 0x10000)
 					expected_len = 0x10000;
@@ -266,6 +285,9 @@ bool DecompressFile(ApfsDir &dir, uint64_t ino, std::vector<uint8_t> &decompress
 	}
 	else
 	{
+		if (csize == 0 || hdr->size > 0x1000000)   // small files only; a damaged size must not use up the memory
+			return false;
+
 		decompressed.resize(hdr->size);
 
 		switch (hdr->algo) {

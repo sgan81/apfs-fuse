@@ -547,6 +547,12 @@ bool ApfsDir::ReadFile(void* data, uint64_t inode, uint64_t offs, size_t size)
 			extent_crypto_id = ext_val->crypto_id;
 		}
 
+		// The search returns the extent before a gap, so check that it covers this position.
+		if (extent_offs >= extent_size) {
+			std::cerr << "DAMAGED block map: inode " << std::dec << inode << " position " << offs << std::endl;
+			return false;
+		}
+
 		blk_idx = extent_offs >> m_blksize_sh;
 		blk_offs = extent_offs & m_blksize_mask_lo;
 
@@ -567,14 +573,16 @@ bool ApfsDir::ReadFile(void* data, uint64_t inode, uint64_t offs, size_t size)
 			{
 				if (g_debug & Dbg_Dir)
 					std::cout << "Full read blk " << extent_paddr + blk_idx << " cnt " << (cur_size >> m_blksize_sh) << std::endl;
-				m_vol.ReadBlocks(bdata, extent_paddr + blk_idx, cur_size >> m_blksize_sh, extent_crypto_id + blk_idx);
+				if (!m_vol.ReadBlocks(bdata, extent_paddr + blk_idx, cur_size >> m_blksize_sh, extent_crypto_id + blk_idx))
+					return false;
 			}
 			else
 			{
 				if (g_debug & Dbg_Dir)
 					std::cout << "Partial read blk " << extent_paddr + blk_idx << " cnt 1" << std::endl;
 
-				m_vol.ReadBlocks(m_tmp_blk.data(), extent_paddr + blk_idx, 1, extent_crypto_id + blk_idx);
+				if (!m_vol.ReadBlocks(m_tmp_blk.data(), extent_paddr + blk_idx, 1, extent_crypto_id + blk_idx))
+					return false;
 
 				if (blk_offs + cur_size > m_blksize)
 					cur_size = m_blksize - blk_offs;
@@ -685,7 +693,8 @@ bool ApfsDir::GetAttribute(std::vector<uint8_t>& data, uint64_t inode, const cha
 		}
 
 		data.resize(xstm->dstream.alloced_size);
-		ReadFile(data.data(), xstm->xattr_obj_id, 0, data.size()); // Read must be multiple of 4K ...
+		if (!ReadFile(data.data(), xstm->xattr_obj_id, 0, data.size())) // Read must be multiple of 4K ...
+			return false;
 		data.resize(xstm->dstream.size);
 
 		if (g_debug & Dbg_Dir)

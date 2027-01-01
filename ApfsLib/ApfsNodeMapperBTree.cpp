@@ -71,7 +71,13 @@ bool ApfsNodeMapperBTree::Init(oid_t omap_oid, xid_t xid)
 
 	memcpy(&m_omap, blk.data(), sizeof(omap_phys_t));
 
-	if ((m_omap.om_o.o_type & OBJECT_TYPE_MASK) == OBJECT_TYPE_BTREE)
+	if (m_omap.om_o.o_oid != omap_oid || m_omap.om_o.o_xid > xid)
+	{
+		std::cerr << "DAMAGED object map: block " << std::dec << omap_oid << " belongs to something else" << std::endl;
+		return false;
+	}
+
+	if ((m_omap.om_o.o_type & OBJECT_TYPE_MASK) != OBJECT_TYPE_OMAP)
 	{
 		std::cerr << "ERROR: Wrong omap type 0x" << std::hex << m_omap.om_o.o_type << std::endl;
 		return false;

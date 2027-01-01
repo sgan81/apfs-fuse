@@ -437,6 +437,7 @@ static void apfs_open(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 			// In strict mode, do not return uncompressed data.
 			if (!rc && !g_lax)
 			{
+				std::cerr << "UNREADABLE compressed file: inode " << std::dec << ino << std::endl;
 				fuse_reply_err(req, EIO);
 				delete f;
 				return;
@@ -471,11 +472,19 @@ static void apfs_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, st
 
 	if (!file->IsCompressed())
 	{
-		// bool rc;
+		if (static_cast<uint64_t>(off) >= file->ino.ds_size)
+			size = 0;
+		else if (off + size > file->ino.ds_size)
+			size = file->ino.ds_size - off;
+
 		std::vector<char> buf(size, 0);
 
-		// rc =
-		dir.ReadFile(buf.data(), file->ino.private_id, off, size);
+		if (size > 0 && !dir.ReadFile(buf.data(), file->ino.private_id, off, size))
+		{
+			std::cerr << "UNREADABLE content: inode " << std::dec << ino << " position " << off << std::endl;
+			fuse_reply_err(req, EIO);
+			return;
+		}
 
 		// std::cerr << "apfs_read: fuse_reply_buf(req, " << reinterpret_cast<uint64_t>(buf.data()) << ", " << size << ")" << std::endl;
 

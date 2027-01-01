@@ -274,6 +274,9 @@ bool BTree::GetIterator(BTreeIterator& it, const void* key, size_t key_size, BTC
 	int index;
 
 	std::shared_ptr<BTreeNode> node(m_root_node);
+
+	if (!node)
+		return false;
 	BTreeEntry e;
 
 	if (m_debug)
@@ -296,7 +299,17 @@ bool BTree::GetIterator(BTreeIterator& it, const void* key, size_t key_size, BTC
 			oid = *reinterpret_cast<const oid_t *>(e.val);
 		}
 
-		node = GetNode(oid, node, index);
+		std::shared_ptr<BTreeNode> child = GetNode(oid, node, index);
+
+		if (!child) {
+			std::cerr << "SKIPPED tree branch: oid " << std::dec << oid << std::endl;
+			child = BTreeIterator::leaf_from(this, node, index + 1);
+			if (!child)
+				return false;
+			it.Setup(this, child, 0);
+			return true;
+		}
+		node = child;
 	}
 
 	index = FindBin(node, key, key_size, func, context, FindMode::GE);
@@ -329,24 +342,16 @@ bool BTree::GetIterator(BTreeIterator& it, const void* key, size_t key_size, BTC
 
 bool BTree::GetIteratorBegin(BTreeIterator& it)
 {
-	oid_t oid;
-
 	std::shared_ptr<BTreeNode> node(m_root_node);
-	BTreeEntry e;
 
-	while (node->level() > 0)
-	{
-		if (!node->GetEntry(e, 0))
-			return false;
+	if (!node)
+		return false;
 
-		if (node->flags() & BTNODE_HASHED) {
-			const btn_index_node_val_t *binv = reinterpret_cast<const btn_index_node_val_t*>(e.val);
-			oid = binv->binv_child_oid + m_oid;
-		} else {
-			oid = *reinterpret_cast<const oid_t *>(e.val);
-		}
-		node = GetNode(oid, node, 0);
-	}
+	if (node->level() > 0)
+		node = BTreeIterator::leaf_from(this, node, 0);
+
+	if (!node)
+		return false;
 
 	it.Setup(this, node, 0);
 
@@ -480,7 +485,7 @@ std::shared_ptr<BTreeNode> BTree::GetNode(oid_t oid, const std::shared_ptr<BTree
 			if (!(omr.flags & OMAP_VAL_NOHEADER)) {
 				if (!VerifyBlock(blk.data(), blk.size()))
 				{
-					std::cerr << "ERROR: GetNode: VerifyBlock failed!" << std::endl;
+					std::cerr << "DAMAGED tree block: oid " << std::dec << oid << " block " << omr.paddr << std::endl;
 					if (g_debug & Dbg_Errors)
 						DumpHex(std::cerr, blk.data(), blk.size());
 					return node;
@@ -498,6 +503,31 @@ std::shared_ptr<BTreeNode> BTree::GetNode(oid_t oid, const std::shared_ptr<BTree
 			if (!m_container.ReadAndVerifyHeaderBlock(blk.data(), omr.paddr))
 			{
 				std::cerr << "ERROR: GetNode: ReadAndVerifyHeaderBlock failed!" << std::endl;
+				return node;
+			}
+		}
+
+		// The checksum only proves that a block is intact. Check that it is also the one that is
+		// meant here: after a crash an old place can hold a newer block of something else.
+		if (!(omr.flags & OMAP_VAL_NOHEADER))
+		{
+			const btree_node_phys_t *btn = reinterpret_cast<const btree_node_phys_t *>(blk.data());
+			const uint32_t type = btn->btn_o.o_type & OBJECT_TYPE_MASK;
+			const char *what = nullptr;
+
+			if (btn->btn_o.o_oid != oid)
+				what = "belongs to something else";
+			else if (parent ? type != OBJECT_TYPE_BTREE_NODE || btn->btn_o.o_subtype != m_root_node->header()->btn_o.o_subtype
+					: type != OBJECT_TYPE_BTREE || !(btn->btn_flags & BTNODE_ROOT))
+				what = "has another type";
+			else if (parent && btn->btn_level + 1 != parent->level())
+				what = "has another level";
+			else if (m_omap ? btn->btn_o.o_xid != omr.xid : btn->btn_o.o_xid > (parent ? parent->header()->btn_o.o_xid : m_xid))
+				what = "has another version";
+
+			if (what)
+			{
+				std::cerr << "DAMAGED tree block: oid " << std::dec << oid << " block " << omr.paddr << " " << what << std::endl;
 				return node;
 			}
 		}
@@ -710,48 +740,52 @@ bool BTreeIterator::GetEntry(BTreeEntry& res) const
 
 std::shared_ptr<BTreeNode> BTreeIterator::next_node()
 {
-	std::shared_ptr<BTreeNode> node;
-	uint32_t pidx;
+	return leaf_from(m_tree, m_node->parent(), m_node->parent_index() + 1);
+}
+
+// First readable leaf at or after branch pidx of node. Damaged branches are logged and skipped.
+std::shared_ptr<BTreeNode> BTreeIterator::leaf_from(BTree *tree, std::shared_ptr<BTreeNode> node, uint32_t pidx)
+{
 	BTreeEntry e;
 	oid_t oid;
 
-	node = m_node;
+	while (node) {
+		if (pidx >= node->entries_cnt()) {
+			pidx = node->parent_index() + 1;
+			node = node->parent();
+			continue;
+		}
 
-#ifdef BTITDBG
-	std::cout << "======== ******** BTreeIterator::next_node() ******** ========" << std::endl;
-	std::cout << "  Current node: " << node->nodeid() << std::endl;
-#endif
-
-	do {
-		pidx = node->parent_index();
-		node = node->parent();
-#ifdef BTITDBG
-		std::cout << "  Navigating up to node " << node->nodeid() << " index " << pidx << std::endl;
-#endif
-		pidx++;
-	} while (node && pidx >= node->entries_cnt());
-
-	if (!node)
-		return std::shared_ptr<BTreeNode>();
-
-	while (node->level() > 0) {
-		node->GetEntry(e, pidx);
+		if (!node->GetEntry(e, pidx)) {
+			pidx++;
+			continue;
+		}
 
 		if (node->flags() & BTNODE_HASHED) {
 			const btn_index_node_val_t *binv = reinterpret_cast<const btn_index_node_val_t *>(e.val);
-			oid = binv->binv_child_oid + m_tree->m_oid;
+			oid = binv->binv_child_oid + tree->m_oid;
 		} else {
 			oid = *reinterpret_cast<const uint64_t *>(e.val);
 		}
 
-#ifdef BTITDBG
-		std::cout << "  Navigating down to node " << oid << std::endl;
-#endif
-		node = m_tree->GetNode(oid, node, pidx);
+		std::shared_ptr<BTreeNode> child = tree->GetNode(oid, node, pidx);
 
-		if (!node)
-			std::cerr << "Failed to load btree node oid " << oid << std::endl;
+		// A branch that two places point to would lead back to the first one, for ever.
+		if (child && child->parent() && (child->parent()->nodeid() != node->nodeid() || child->parent_index() != pidx)) {
+			std::cerr << "DAMAGED tree branch: oid " << std::dec << oid << " is used twice" << std::endl;
+			child.reset();
+		}
 
+		if (!child) {
+			std::cerr << "SKIPPED tree branch: oid " << std::dec << oid << std::endl;
+			pidx++;
+			continue;
+		}
+
+		if (child->level() == 0 && child->entries_cnt() > 0)
+			return child;
+
+		node = child;
 		pidx = 0;
 	}
 

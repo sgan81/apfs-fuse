@@ -38,6 +38,7 @@
 
 extern "C" {
 #include <lzfse.h>
+#include <lzfse_internal.h>
 #include <lzvn_decode_base.h>
 }
 
@@ -451,14 +452,13 @@ size_t DecompressZLib(uint8_t *dst, size_t dst_size, const uint8_t *src, size_t 
 
 	do {
 		ret = inflate(&strm, Z_NO_FLUSH);
-		if (ret == Z_NEED_DICT || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR)
-		{
-			strm.avail_out = 0;
-			break;
-		}
-	} while (ret != Z_STREAM_END);
+	} while (ret == Z_OK);
 
 	inflateEnd(&strm);
+
+	// Anything but a proper end means damaged or incomplete data.
+	if (ret != Z_STREAM_END)
+		return 0;
 
 	return dst_size - strm.avail_out;
 }
@@ -557,7 +557,21 @@ size_t DecompressBZ2(uint8_t * dst, size_t dst_size, const uint8_t * src, size_t
 
 size_t DecompressLZFSE(uint8_t * dst, size_t dst_size, const uint8_t * src, size_t src_size)
 {
-	return lzfse_decode_buffer(dst, dst_size, src, src_size, nullptr);
+	// lzfse_decode_buffer reports a full buffer even if the data ended before it was full.
+	std::vector<uint8_t> scratch(lzfse_decode_scratch_size());
+	lzfse_decoder_state *s = reinterpret_cast<lzfse_decoder_state *>(scratch.data());
+
+	s->src = src;
+	s->src_begin = src;
+	s->src_end = src + src_size;
+	s->dst = dst;
+	s->dst_begin = dst;
+	s->dst_end = dst + dst_size;
+
+	int status = lzfse_decode(s);
+	if (status != LZFSE_STATUS_OK && status != LZFSE_STATUS_DST_FULL)
+		return 0;
+	return static_cast<size_t>(s->dst - dst);
 }
 
 size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, size_t src_size)
@@ -597,12 +611,11 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 	uint32_t dp;
 	uint32_t lp;
 
-	if (inp[0] != 'Z' || inp[1] != 'B' || inp[2] != 'M' || (inp[3] & 0xF0) != 0)
+	if (src_size < 4 || inp[0] != 'Z' || inp[1] != 'B' || inp[2] != 'M' || (inp[3] & 0xF0) != 0)
 		return 0;
 
 	flags = inp[3];
 
-	assert(flags == 9);
 	if (flags != 9) {
 		log_error("LZBITMAP: Flags != 0x09\n");
 		return 0;
@@ -611,6 +624,11 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 	inp += 4;
 
 	while (true) {
+		if (in_end - inp < 6) {
+			log_error("LZBITMAP: Data ends too early.\n");
+			return 0;
+		}
+
 		compressed_size = inp[0] | inp[1] << 8 | inp[2] << 16;
 		uncompressed_size = inp[3] | inp[4] << 8 | inp[5] << 16;
 
@@ -621,9 +639,9 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 		}
 
 		if (compressed_size == uncompressed_size + 6) {
-			if (outp + uncompressed_size > out_end || inp + compressed_size > in_end) {
+			if (uncompressed_size > out_end - outp || compressed_size > in_end - inp) {
 				log_error("LZBITMAP: Buffer overrun.\n");
-				break;
+				return 0;
 			}
 			memcpy(outp, inp + 6, uncompressed_size);
 			outp += uncompressed_size;
@@ -631,9 +649,21 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 			continue;
 		}
 
+		if (compressed_size < 15 + 0x11 || compressed_size > in_end - inp) {
+			log_error("LZBITMAP: Invalid block size.\n");
+			return 0;
+		}
+
 		distances_offset = inp[6] | inp[7] << 8 | inp[8] << 16;
 		bitmap_offset = inp[9] | inp[10] << 8 | inp[11] << 16;
 		token_offset = inp[12] | inp[13] << 8 | inp[14] << 16;
+
+		if (distances_offset < 15 || bitmap_offset < distances_offset || token_offset < bitmap_offset ||
+			token_offset > compressed_size - 0x11 || compressed_size - 0x11 - token_offset > 0x800 ||
+			uncompressed_size > 0x8000 || uncompressed_size > out_end - outp) {
+			log_error("LZBITMAP: Invalid block header.\n");
+			return 0;
+		}
 
 		literals = inp + 15;
 		distances = inp + distances_offset;
@@ -673,17 +703,25 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 		p = scratch + 0x1000;
 
 		o = 0;
-		for (n = 0; n < tmp_size; n++) {
+		for (n = 0; n < tmp_size && o < ntoken; n++) {
 			t = p[n];
 			if (t == 0xF) {
+				if (n == 0) {
+					log_error("LZBITMAP: Invalid token.\n");
+					return 0;
+				}
 				t = p[n - 1];
 				rlecnt = 3;
 				do {
 					n++;
+					if (n >= tmp_size) {
+						log_error("LZBITMAP: Tokens end too early.\n");
+						return 0;
+					}
 					rlecnt += p[n];
 				} while (p[n] == 0xF);
 
-				for (m = 0; m < rlecnt; m++)
+				for (m = 0; m < rlecnt && o < ntoken; m++)
 					scratch[o++] = t;
 			}
 			else {
@@ -691,8 +729,10 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 			}
 		}
 
-		if (o != ntoken)
-			log_debug("RLE size = %X, ntoken = %X\n", o, ntoken);
+		if (o != ntoken) {
+			log_error("LZBITMAP: %X tokens instead of %X.\n", o, ntoken);
+			return 0;
+		}
 
 		o = 0;
 		m = 0;
@@ -702,20 +742,20 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 		bp = 0;
 		lp = 0;
 		block_end = outp + uncompressed_size;
-		assert(block_end <= out_end);
-
-		if (block_end > out_end) {
-			log_error("LZBITMAP: Output buffer too small.\n");
-			block_end = out_end;
-		}
 
 		for (n = 0; n < ntoken; n++) {
 			t = scratch[n];
-			if (t < tkn_split)
+			if (t < tkn_split) {
+				if (bp >= token_offset - bitmap_offset)
+					return 0;
 				bmp = bitmaps[bp++];
+			}
 			else
 				bmp = token_map_bmp[t];
 			tkn = token_map_tkn[t];
+
+			if (tkn == 3 || dp + tkn > bitmap_offset - distances_offset)
+				return 0;
 
 			if (tkn == 1) {
 				dist = distances[dp++];
@@ -726,10 +766,16 @@ size_t DecompressLZBITMAP(uint8_t* dst, size_t dst_size, const uint8_t* src, siz
 			}
 
 			for (m = 0; m < 8 && outp < block_end; m++) {
-				if (bmp & 1)
+				if (bmp & 1) {
+					if (lp >= distances_offset - 15)
+						return 0;
 					*outp = literals[lp++];
-				else
+				}
+				else {
+					if (dist == 0 || dist > outp - dst)
+						return 0;
 					*outp = *(outp - dist);
+				}
 				bmp >>= 1;
 				outp++;
 			}
