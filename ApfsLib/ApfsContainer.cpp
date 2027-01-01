@@ -219,6 +219,16 @@ ApfsVolume *ApfsContainer::GetVolume(unsigned int fsid, const std::string &passp
 	if (omr.paddr == 0)
 		return nullptr;
 
+	// An intact block of something else, or of another version, would show another state as good.
+	std::vector<uint8_t> blk(GetBlocksize());
+	const obj_phys_t *obj = reinterpret_cast<const obj_phys_t *>(blk.data());
+
+	if (!ReadAndVerifyHeaderBlock(blk.data(), omr.paddr) || obj->o_oid != oid || obj->o_xid != omr.xid)
+	{
+		std::cerr << "DAMAGED volume header: block " << std::dec << omr.paddr << std::endl;
+		return nullptr;
+	}
+
 	vol = new ApfsVolume(*this);
 	if (snap_xid != 0)
 		rc = vol->MountSnapshot(omr.paddr, snap_xid);
